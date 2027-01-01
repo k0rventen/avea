@@ -156,8 +156,7 @@ def test_stalled_finalizer_cleanup_is_bounded(monkeypatch, caplog):
     bulb._client = SimpleNamespace(stop_notify=stall, disconnect=stall)
     del bulb
     thread.join(timeout=3)
-    assert "Failed to stop Avea notifications" in caplog.text
-    assert "Timed out disconnecting abandoned Avea client" in caplog.text
+    assert "Timed out disconnecting Avea client" in caplog.text
     assert not thread.is_alive()
     assert loop.is_closed()
 
@@ -236,3 +235,36 @@ def test_collection_after_close_timeout_stops_worker(monkeypatch):
     assert cancelled.is_set()
     assert not thread.is_alive()
     assert loop.is_closed()
+
+
+def test_notify_timeout_still_disconnects(monkeypatch, caplog):
+    monkeypatch.setattr("avea.avea._BLE_CLOSE_TIMEOUT", 0.01)
+
+    async def stall(*args):
+        await asyncio.Event().wait()
+
+    client = SimpleNamespace(stop_notify=stall, disconnect=AsyncMock())
+    asyncio.run(Bulb._disconnect_client(client))
+    assert "Failed to stop Avea notifications" in caplog.text
+    client.disconnect.assert_awaited_once()
+
+
+def test_shutdown_expires_even_when_client_retains_bulb(monkeypatch):
+    monkeypatch.setattr("avea.avea._WORKER_CLOSE_TIMEOUT", 0.02)
+    monkeypatch.setattr("avea.avea._TEARDOWN_LIMIT", 0.2)
+    bulb = Bulb("test")
+    bulb._ensure_loop()
+    thread, loop = bulb._loop_thread, bulb._loop
+    release = asyncio.Event()
+    client = SimpleNamespace(
+        owner=bulb, stop_notify=AsyncMock(), disconnect=release.wait
+    )
+    bulb._client = client
+    with pytest.raises(TimeoutError):
+        bulb.close()
+    del bulb
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert loop.is_closed()
+    with pytest.raises(TimeoutError, match="teardown"):
+        client.owner.close()
