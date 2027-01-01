@@ -74,7 +74,6 @@ class Bulb:
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
-        self._loop_ready: Optional[threading.Event] = None
         self._client: Optional[BleakClient] = None
         self._notification_event: Optional[asyncio.Event] = None
         self._expected_cmd: Optional[int] = None
@@ -85,10 +84,10 @@ class Bulb:
     # ------------------------------------------------------------------
     # Event loop helpers
     # ------------------------------------------------------------------
-    def _start_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+    @staticmethod
+    def _start_loop(loop: asyncio.AbstractEventLoop, ready: threading.Event) -> None:
         asyncio.set_event_loop(loop)
-        if self._loop_ready:
-            self._loop_ready.set()
+        ready.set()
         loop.run_forever()
 
     def _ensure_loop(self) -> None:
@@ -96,12 +95,12 @@ class Bulb:
             return
         loop = asyncio.new_event_loop()
         self._loop = loop
-        self._loop_ready = threading.Event()
+        ready = threading.Event()
         self._loop_thread = threading.Thread(
-            target=self._start_loop, args=(loop,), daemon=True
+            target=self._start_loop, args=(loop, ready), daemon=True
         )
         self._loop_thread.start()
-        self._loop_ready.wait()
+        ready.wait()
 
     def _submit(self, coro: Awaitable):
         self._ensure_loop()
@@ -119,7 +118,6 @@ class Bulb:
         loop.close()
         self._loop = None
         self._loop_thread = None
-        self._loop_ready = None
 
     def close(self) -> None:
         """Close the BLE connection and stop the internal event loop.
