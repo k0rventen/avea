@@ -145,6 +145,8 @@ class Bulb:
     # ------------------------------------------------------------------
     def _notification_handler(self, _: int, data: bytearray) -> None:
         payload = bytes(data)
+        if payload[:1] == b"\x35" and len(payload) < 9:
+            return
         self.process_notification(payload)
         event = self._notification_event
         expected = self._expected_cmd
@@ -658,7 +660,6 @@ class Bulb:
             finally:
                 if not already_connected:
                     self.disconnect()
-            self._color_known = True
             return self.white, self.red, self.green, self.blue
 
     def get_rgb(self):
@@ -680,7 +681,6 @@ class Bulb:
             finally:
                 if not already_connected:
                     self.disconnect()
-            self._color_known = True
             return int(self.red / 16), int(self.green / 16), int(self.blue / 16)
 
     def get_name(self):
@@ -736,7 +736,7 @@ class Bulb:
         if cmd == 0x57:
             self.brightness = int.from_bytes(values, "little")
 
-        elif cmd == 0x35:
+        elif cmd == 0x35 and len(values) >= 8:
             hex_val = values.hex()
             self.red = int.from_bytes(bytes.fromhex(hex_val[-4:]), "little") ^ int(
                 0x3000
