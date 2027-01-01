@@ -15,6 +15,7 @@ from typing import Awaitable, Callable, Optional, Sequence
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
 from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
 from bleak_retry_connector import establish_connection
 
 __all__ = [
@@ -738,40 +739,25 @@ class Bulb:
 # Discovery helpers
 # ----------------------------------------------------------------------
 async def _discover(timeout: float) -> list:
-    devices = await BleakScanner.discover(timeout=timeout)
+    devices = await BleakScanner.discover(timeout=timeout, return_adv=True)
     bulbs = []
-    for dev in devices:
-        if _is_avea_device(dev):
-            bulb = Bulb(dev.address)
-            bulb._device = dev
-            if getattr(dev, "name", None):
-                bulb.name = dev.name
+    for device, advertisement in devices.values():
+        if _is_avea_device(device, advertisement):
+            bulb = Bulb(device.address)
+            bulb._device = device
+            bulb.name = advertisement.local_name or device.name or bulb.name
             bulbs.append(bulb)
     return bulbs
 
 
-def _is_avea_device(device) -> bool:
-    name_sources = [getattr(device, "name", None)]
-    metadata = getattr(device, "metadata", {}) or {}
-    name_sources.append(metadata.get("local_name"))
+def _is_avea_device(device: BLEDevice, advertisement: AdvertisementData) -> bool:
+    if any("Avea" in name for name in (device.name, advertisement.local_name) if name):
+        return True
 
-    for name in name_sources:
-        if name and "Avea" in name:
-            return True
+    if any(uuid.lower() == AVEA_SERVICE_UUID for uuid in advertisement.service_uuids):
+        return True
 
-    for value in metadata.get("manufacturer_data", {}).values():
-        try:
-            decoded = bytes(value).decode("utf-8", errors="ignore")
-        except (TypeError, ValueError):
-            continue
-        if "Avea" in decoded:
-            return True
-
-    for uuid in metadata.get("uuids", []) or []:
-        if isinstance(uuid, str) and "Avea" in uuid:
-            return True
-
-    return False
+    return any(b"Avea" in value for value in advertisement.manufacturer_data.values())
 
 
 def _run_async(factory: Callable[[], Awaitable]):
