@@ -9,6 +9,7 @@ import logging
 import math
 import re
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Awaitable, Callable, Optional, Sequence
@@ -94,7 +95,11 @@ class Bulb:
     def _start_loop(loop: asyncio.AbstractEventLoop, ready: threading.Event) -> None:
         asyncio.set_event_loop(loop)
         ready.set()
-        loop.run_forever()
+        try:
+            loop.run_forever()
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
 
     def _ensure_loop(self) -> None:
         if self._loop is not None:
@@ -113,17 +118,13 @@ class Bulb:
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
 
-    def _shutdown_loop(self) -> None:
-        loop = self._loop
-        thread = self._loop_thread
-        if loop is None:
-            return
-        loop.call_soon_threadsafe(loop.stop)
-        if thread and thread.is_alive():
-            thread.join(timeout=1)
-        loop.close()
-        self._loop = None
-        self._loop_thread = None
+    @staticmethod
+    async def _finish_close(client: Optional[BleakClient]) -> None:
+        try:
+            if client is not None:
+                await Bulb._disconnect_client(client)
+        finally:
+            asyncio.get_running_loop().stop()
 
     def close(self) -> None:
         """Close the BLE connection and stop the internal event loop.
@@ -133,12 +134,15 @@ class Bulb:
         resources explicitly.
         """
         with self._op_lock:
-            if self._loop is None:
+            loop, thread = self._loop, self._loop_thread
+            if loop is None:
                 return
-            with suppress(Exception):
-                if self._client:
-                    self._submit(self._disconnect())
-            self._shutdown_loop()
+            client, self._client = self._client, None
+            self._loop = self._loop_thread = None
+            # The last reference may disappear inside a notification callback.
+            loop.call_soon_threadsafe(loop.create_task, self._finish_close(client))
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=10)
 
     def __del__(self):
         with suppress(Exception):
@@ -187,10 +191,14 @@ class Bulb:
                 timeout=15.0,
                 use_services_cache=False,
             )
-            await client.start_notify(
-                CONTROL_CHARACTERISTIC_UUID,
-                self._notification_handler,
-            )
+            handler = weakref.WeakMethod(self._notification_handler)
+
+            def notify(sender, data):
+                callback = handler()
+                if callback is not None:
+                    callback(sender, data)
+
+            await client.start_notify(CONTROL_CHARACTERISTIC_UUID, notify)
         except (BleakError, asyncio.TimeoutError, OSError):
             _LOGGER.warning(
                 "Could not connect to the Bulb %s",
@@ -208,8 +216,11 @@ class Bulb:
     async def _disconnect(self) -> None:
         client = self._client
         self._client = None
-        if not client:
-            return
+        if client is not None:
+            await self._disconnect_client(client)
+
+    @staticmethod
+    async def _disconnect_client(client: BleakClient) -> None:
         with suppress(Exception):
             await client.stop_notify(CONTROL_CHARACTERISTIC_UUID)
         with suppress(Exception):
