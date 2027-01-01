@@ -9,6 +9,7 @@ import logging
 import math
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Awaitable, Callable, Optional, Sequence
 
@@ -780,27 +781,14 @@ def _is_avea_device(device) -> bool:
 
 def _run_async(factory: Callable[[], Awaitable]):
     try:
-        return asyncio.run(factory())
+        asyncio.get_running_loop()
     except RuntimeError:
-        result = {}
-        error = {}
+        pass
+    else:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(lambda: asyncio.run(factory())).result()
 
-        def runner():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                result["value"] = loop.run_until_complete(factory())
-            except Exception as exc:
-                error["exc"] = exc
-            finally:
-                loop.close()
-
-        thread = threading.Thread(target=runner)
-        thread.start()
-        thread.join()
-        if "exc" in error:
-            raise error["exc"]
-        return result.get("value")
+    return asyncio.run(factory())
 
 
 def discover_avea_bulbs(timeout: float = 4.0):
