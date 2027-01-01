@@ -403,7 +403,7 @@ class Bulb:
                 )
                 await self._disconnect()
                 if not await self._connect():
-                    break
+                    raise
                 await self._write_command(payload, with_response=False)
             if interval:
                 await asyncio.sleep(interval)
