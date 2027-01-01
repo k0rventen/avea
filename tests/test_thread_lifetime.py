@@ -1,6 +1,11 @@
+import asyncio
 import gc
+import threading
 import weakref
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from avea.avea import Bulb
 
@@ -16,6 +21,7 @@ def test_abandoned_bulb_does_not_retain_its_thread():
     try:
         del bulb
         gc.collect()
+        thread.join(timeout=3)
         assert ref() is None
         assert not thread.is_alive()
         assert loop.is_closed()
@@ -26,8 +32,6 @@ def test_abandoned_bulb_does_not_retain_its_thread():
 
 
 def test_connected_bulb_is_not_retained_by_ble_backend():
-    from types import SimpleNamespace
-    from unittest.mock import patch
 
     client = SimpleNamespace(
         is_connected=True,
@@ -59,7 +63,6 @@ def test_connected_bulb_is_not_retained_by_ble_backend():
 
 
 def test_collect_client_cycle_on_worker():
-    from types import SimpleNamespace
 
     disconnected = AsyncMock()
     bulb = Bulb("test")
@@ -84,36 +87,93 @@ def test_collect_client_cycle_on_worker():
     assert ref() is None
 
 
-def test_close_waits_for_slow_disconnect():
-    import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
+def test_close_timeout_is_reported_and_retry_waits(monkeypatch):
     bulb = Bulb("test")
     bulb._ensure_loop()
     thread, loop = bulb._loop_thread, bulb._loop
     release = asyncio.Event()
+    entered = threading.Event()
 
     async def disconnect():
+        entered.set()
         await release.wait()
 
     bulb._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=disconnect)
-    join = thread.join
-
-    def simulate_slow_disconnect(timeout=None):
-        # A timed wait expires before BLE teardown. An unbounded wait
-        # lets the backend finish without spending ten seconds in CI.
-        if timeout is None:
-            loop.call_soon_threadsafe(release.set)
-            join(timeout=3)
-
     try:
-        with patch.object(thread, "join", simulate_slow_disconnect):
-            bulb.close()
-        assert not thread.is_alive()
-        assert loop.is_closed()
-        bulb.close()
+        with monkeypatch.context() as m:
+            m.setattr("avea.avea._WORKER_CLOSE_TIMEOUT", 0.02)
+            with pytest.raises(TimeoutError):
+                bulb.close()
+            assert entered.wait(2)
+            with pytest.raises(TimeoutError):
+                bulb.close()
+            with pytest.raises(RuntimeError, match="shutdown"):
+                bulb.connect()
     finally:
-        if thread.is_alive():
+        loop.call_soon_threadsafe(release.set)
+        bulb.close()
+    assert not thread.is_alive()
+    assert loop.is_closed()
+
+
+def test_worker_and_external_close_share_shutdown():
+    bulb = Bulb("test")
+    bulb._ensure_loop()
+    thread, loop = bulb._loop_thread, bulb._loop
+    entered = threading.Event()
+    resumed = threading.Event()
+
+    async def disconnect():
+        entered.set()
+        await asyncio.sleep(0.05)
+        bulb.close()
+        resumed.set()
+
+    bulb._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=disconnect)
+    loop.call_soon_threadsafe(bulb.close)
+    assert entered.wait(2)
+    bulb.close()
+    assert resumed.is_set()
+    assert not thread.is_alive()
+    assert loop.is_closed()
+
+
+def test_stalled_ble_cleanup_is_bounded(monkeypatch, caplog):
+    monkeypatch.setattr("avea.avea._BLE_CLOSE_TIMEOUT", 0.02)
+    bulb = Bulb("test")
+    bulb._ensure_loop()
+    thread, loop = bulb._loop_thread, bulb._loop
+
+    async def stall(*args):
+        await asyncio.Event().wait()
+
+    bulb._client = SimpleNamespace(stop_notify=stall, disconnect=stall)
+    bulb.close()
+    assert "Failed to stop Avea notifications" in caplog.text
+    assert "Failed to disconnect Avea client" in caplog.text
+    assert not thread.is_alive()
+    assert loop.is_closed()
+
+
+def test_finalizer_does_not_wait_for_disconnect():
+    bulb = Bulb("test")
+    bulb._ensure_loop()
+    thread, loop = bulb._loop_thread, bulb._loop
+    release = asyncio.Event()
+    entered = threading.Event()
+
+    async def disconnect():
+        entered.set()
+        await release.wait()
+
+    bulb._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=disconnect)
+    with patch.object(thread, "join") as join:
+        del bulb
+        gc.collect()
+        try:
+            assert entered.wait(2)
+            join.assert_not_called()
+        finally:
             loop.call_soon_threadsafe(release.set)
-            join(timeout=3)
+    thread.join(timeout=3)
+    assert loop.is_closed()
