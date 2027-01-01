@@ -426,9 +426,11 @@ class Bulb:
             if not already_connected and not self.connect():
                 self.fw_version = ""
                 return ""
-            value = self._submit(self._read_firmware_version())
-            if not already_connected:
-                self.disconnect()
+            try:
+                value = self._submit(self._read_firmware_version())
+            finally:
+                if not already_connected:
+                    self.disconnect()
         result = _format_firmware_version(value) if isinstance(value, str) else ""
         self.fw_version = result
         return result
@@ -466,9 +468,11 @@ class Bulb:
             if not already_connected and not self.connect():
                 self.hardware_revision = ""
                 return ""
-            value = self._submit(self._read_hardware_revision())
-            if not already_connected:
-                self.disconnect()
+            try:
+                value = self._submit(self._read_hardware_revision())
+            finally:
+                if not already_connected:
+                    self.disconnect()
         result = value if isinstance(value, str) else ""
         self.hardware_revision = result
         return result
@@ -485,9 +489,11 @@ class Bulb:
             if not already_connected and not self.connect():
                 self.manufacturer_name = ""
                 return ""
-            value = self._submit(self._read_manufacturer_name())
-            if not already_connected:
-                self.disconnect()
+            try:
+                value = self._submit(self._read_manufacturer_name())
+            finally:
+                if not already_connected:
+                    self.disconnect()
         result = value if isinstance(value, str) else ""
         self.manufacturer_name = result
         return result
@@ -504,9 +510,11 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return
-            self._submit(self._write_command(payload))
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(self._write_command(payload))
+            finally:
+                if not already_connected:
+                    self.disconnect()
         self.brightness = check_bounds(brightness)
 
     def get_brightness(self):
@@ -520,11 +528,13 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return self.brightness
-            self._submit(
-                self._request_notification(b"\x57", expected_cmd=0x57, delay=0.5)
-            )
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(
+                    self._request_notification(b"\x57", expected_cmd=0x57, delay=0.5)
+                )
+            finally:
+                if not already_connected:
+                    self.disconnect()
             return self.brightness
 
     def set_color(self, white, red, green, blue):
@@ -549,9 +559,11 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return
-            self._submit(self._write_command(payload))
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(self._write_command(payload))
+            finally:
+                if not already_connected:
+                    self.disconnect()
         self.white = check_bounds(white)
         self.red = check_bounds(red)
         self.green = check_bounds(green)
@@ -613,15 +625,19 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return
-            self._submit(
-                self._smooth_transition(red_table, green_table, blue_table, interval)
-            )
-            self.red = target_red_12
-            self.green = target_green_12
-            self.blue = target_blue_12
-            self._color_known = True
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(
+                    self._smooth_transition(
+                        red_table, green_table, blue_table, interval
+                    )
+                )
+                self.red = target_red_12
+                self.green = target_green_12
+                self.blue = target_blue_12
+                self._color_known = True
+            finally:
+                if not already_connected:
+                    self.disconnect()
 
     def get_color(self):
         """Read the current 12-bit white, red, green and blue channel values.
@@ -635,11 +651,13 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return self.white, self.red, self.green, self.blue
-            self._submit(
-                self._request_notification(b"\x35", expected_cmd=0x35, delay=0.5)
-            )
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(
+                    self._request_notification(b"\x35", expected_cmd=0x35, delay=0.5)
+                )
+            finally:
+                if not already_connected:
+                    self.disconnect()
             self._color_known = True
             return self.white, self.red, self.green, self.blue
 
@@ -655,11 +673,13 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return int(self.red / 16), int(self.green / 16), int(self.blue / 16)
-            self._submit(
-                self._request_notification(b"\x35", expected_cmd=0x35, delay=0.5)
-            )
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(
+                    self._request_notification(b"\x35", expected_cmd=0x35, delay=0.5)
+                )
+            finally:
+                if not already_connected:
+                    self.disconnect()
             self._color_known = True
             return int(self.red / 16), int(self.green / 16), int(self.blue / 16)
 
@@ -674,11 +694,13 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return self.name
-            self._submit(
-                self._request_notification(b"\x58", expected_cmd=0x58, delay=0.5)
-            )
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(
+                    self._request_notification(b"\x58", expected_cmd=0x58, delay=0.5)
+                )
+            finally:
+                if not already_connected:
+                    self.disconnect()
             return self.name
 
     def set_name(self, name: str):
@@ -693,9 +715,11 @@ class Bulb:
             already_connected = self._is_connected()
             if not already_connected and not self.connect():
                 return
-            self._submit(self._write_command(command))
-            if not already_connected:
-                self.disconnect()
+            try:
+                self._submit(self._write_command(command))
+            finally:
+                if not already_connected:
+                    self.disconnect()
 
     def process_notification(self, data: bytes):
         """Update cached bulb state from a raw BLE notification payload.
