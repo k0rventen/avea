@@ -131,7 +131,8 @@ class Bulb:
 
         Calling this method is safe even when the bulb is already closed. Use it
         when the object is no longer needed to release Bluetooth and thread
-        resources explicitly.
+        resources explicitly. Outside the BLE worker, this waits for the
+        connection and event loop to shut down.
         """
         with self._op_lock:
             loop, thread = self._loop, self._loop_thread
@@ -142,7 +143,7 @@ class Bulb:
             # The last reference may disappear inside a notification callback.
             loop.call_soon_threadsafe(loop.create_task, self._finish_close(client))
             if thread is not None and thread is not threading.current_thread():
-                thread.join(timeout=10)
+                thread.join()
 
     def __del__(self):
         with suppress(Exception):

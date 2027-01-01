@@ -82,3 +82,38 @@ def test_collect_client_cycle_on_worker():
     assert loop.is_closed()
     disconnected.assert_awaited_once()
     assert ref() is None
+
+
+def test_close_waits_for_slow_disconnect():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    bulb = Bulb("test")
+    bulb._ensure_loop()
+    thread, loop = bulb._loop_thread, bulb._loop
+    release = asyncio.Event()
+
+    async def disconnect():
+        await release.wait()
+
+    bulb._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=disconnect)
+    join = thread.join
+
+    def simulate_slow_disconnect(timeout=None):
+        # A timed wait expires before BLE teardown. An unbounded wait
+        # lets the backend finish without spending ten seconds in CI.
+        if timeout is None:
+            loop.call_soon_threadsafe(release.set)
+            join(timeout=3)
+
+    try:
+        with patch.object(thread, "join", simulate_slow_disconnect):
+            bulb.close()
+        assert not thread.is_alive()
+        assert loop.is_closed()
+        bulb.close()
+    finally:
+        if thread.is_alive():
+            loop.call_soon_threadsafe(release.set)
+            join(timeout=3)
