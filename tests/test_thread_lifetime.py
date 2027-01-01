@@ -93,25 +93,31 @@ def test_close_timeout_is_reported_and_retry_waits(monkeypatch):
     thread, loop = bulb._loop_thread, bulb._loop
     release = asyncio.Event()
     entered = threading.Event()
+    finished = threading.Event()
 
     async def disconnect():
         entered.set()
         await release.wait()
+        finished.set()
 
     bulb._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=disconnect)
     try:
         with monkeypatch.context() as m:
-            m.setattr("avea.avea._WORKER_CLOSE_TIMEOUT", 0.02)
+            m.setattr("avea.avea._BLE_CLOSE_TIMEOUT", 0.005)
+            m.setattr("avea.avea._WORKER_CLOSE_TIMEOUT", 0.05)
             with pytest.raises(TimeoutError):
                 bulb.close()
             assert entered.wait(2)
+            with pytest.raises(TimeoutError):
+                bulb.disconnect()
             with pytest.raises(TimeoutError):
                 bulb.close()
             with pytest.raises(RuntimeError, match="shutdown"):
                 bulb.connect()
     finally:
         loop.call_soon_threadsafe(release.set)
-        bulb.close()
+        bulb.disconnect()
+    assert finished.is_set()
     assert not thread.is_alive()
     assert loop.is_closed()
 
@@ -138,7 +144,7 @@ def test_worker_and_external_close_share_shutdown():
     assert loop.is_closed()
 
 
-def test_stalled_ble_cleanup_is_bounded(monkeypatch, caplog):
+def test_stalled_finalizer_cleanup_is_bounded(monkeypatch, caplog):
     monkeypatch.setattr("avea.avea._BLE_CLOSE_TIMEOUT", 0.02)
     bulb = Bulb("test")
     bulb._ensure_loop()
@@ -148,7 +154,8 @@ def test_stalled_ble_cleanup_is_bounded(monkeypatch, caplog):
         await asyncio.Event().wait()
 
     bulb._client = SimpleNamespace(stop_notify=stall, disconnect=stall)
-    bulb.close()
+    del bulb
+    thread.join(timeout=3)
     assert "Failed to stop Avea notifications" in caplog.text
     assert "Failed to disconnect Avea client" in caplog.text
     assert not thread.is_alive()
