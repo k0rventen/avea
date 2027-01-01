@@ -9,6 +9,7 @@ import logging
 import math
 import re
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -56,6 +57,40 @@ def _decode_ble_string(payload: bytes | bytearray) -> str:
     return payload.decode("utf-8").split("\x00", 1)[0]
 
 
+class _Shutdown:
+    """Track BLE teardown independently of the bulb's lifetime."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, client: Optional[BleakClient]):
+        self.loop = loop
+        self.task: Optional[asyncio.Task] = None
+        loop.call_soon_threadsafe(self._start, client)
+
+    def _start(self, client: Optional[BleakClient]) -> None:
+        if client is None:
+            self.loop.stop()
+            return
+        self.task = self.loop.create_task(Bulb._disconnect_client(client))
+        self.task.add_done_callback(self._done)
+
+    def _done(self, task: asyncio.Task) -> None:
+        self.task = None
+        self.loop.stop()
+
+    def finalize(self) -> None:
+        # Only abandonment permits cancellation. Explicit callers can retry
+        # waiting without interrupting an in-flight BlueZ disconnect.
+        self.loop.call_soon_threadsafe(
+            self.loop.call_later, 2 * _BLE_CLOSE_TIMEOUT, self._expire
+        )
+
+    def _expire(self) -> None:
+        if self.task is not None and not self.task.done():
+            _LOGGER.warning("Timed out disconnecting abandoned Avea client")
+            self.task.cancel()
+            # Give cooperative cancellation a chance to run before stopping.
+            self.loop.call_later(1.0, self.loop.stop)
+
+
 class Bulb:
     """Represent and control a single Elgato Avea bulb.
 
@@ -82,6 +117,7 @@ class Bulb:
         self.white = 0
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._shutdown: Optional[_Shutdown] = None
         self._loop_thread: Optional[threading.Thread] = None
         self._client: Optional[BleakClient] = None
         self._notification_event: Optional[asyncio.Event] = None
@@ -108,6 +144,7 @@ class Bulb:
             return
         if self._loop_thread is not None and self._loop_thread.is_alive():
             raise RuntimeError("Bulb shutdown is still in progress")
+        self._shutdown = None
         loop = asyncio.new_event_loop()
         self._loop = loop
         ready = threading.Event()
@@ -127,23 +164,13 @@ class Bulb:
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
 
-    @staticmethod
-    async def _finish_close(client: Optional[BleakClient], finalizing: bool) -> None:
-        try:
-            if client is not None:
-                await Bulb._disconnect_client(client, finalizing=finalizing)
-        finally:
-            asyncio.get_running_loop().stop()
-
-    def _begin_close(self, *, finalizing: bool = False) -> Optional[threading.Thread]:
+    def _begin_close(self) -> Optional[threading.Thread]:
         # Keep the worker visible until it exits, including for repeated close().
         loop = self._loop
         if loop is not None:
-            client, self._client = self._client, None
+            self._shutdown = _Shutdown(loop, self._client)
+            self._client = None
             self._loop = None
-            loop.call_soon_threadsafe(
-                loop.create_task, self._finish_close(client, finalizing)
-            )
         return self._loop_thread
 
     def close(self) -> None:
@@ -164,21 +191,28 @@ class Bulb:
                 self._op_lock.release()
             return
 
-        with self._op_lock:
+        deadline = time.monotonic() + _WORKER_CLOSE_TIMEOUT
+        if not self._op_lock.acquire(timeout=_WORKER_CLOSE_TIMEOUT):
+            raise TimeoutError("Avea operation still in progress")
+        try:
             thread = self._begin_close()
-        self._wait_for_shutdown(thread)
+        finally:
+            self._op_lock.release()
+        self._wait_for_shutdown(thread, deadline)
 
     @staticmethod
-    def _wait_for_shutdown(thread: Optional[threading.Thread]) -> None:
+    def _wait_for_shutdown(thread: Optional[threading.Thread], deadline: float) -> None:
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=_WORKER_CLOSE_TIMEOUT)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if thread.is_alive():
                 raise TimeoutError("Avea BLE worker did not stop")
 
     def __del__(self):
         # The last reference can disappear on any thread, including the worker.
         with suppress(Exception):
-            self._begin_close(finalizing=True)
+            self._begin_close()
+            if self._shutdown is not None:
+                self._shutdown.finalize()
 
     # ------------------------------------------------------------------
     # Connection handling
@@ -252,9 +286,7 @@ class Bulb:
             await self._disconnect_client(client)
 
     @staticmethod
-    async def _disconnect_client(
-        client: BleakClient, *, finalizing: bool = False
-    ) -> None:
+    async def _disconnect_client(client: BleakClient) -> None:
         try:
             await asyncio.wait_for(
                 client.stop_notify(CONTROL_CHARACTERISTIC_UUID), _BLE_CLOSE_TIMEOUT
@@ -262,12 +294,7 @@ class Bulb:
         except Exception:
             _LOGGER.warning("Failed to stop Avea notifications", exc_info=True)
         try:
-            if finalizing:
-                await asyncio.wait_for(client.disconnect(), _BLE_CLOSE_TIMEOUT)
-            else:
-                # The caller times out independently. Cancelling a BlueZ
-                # disconnect can leave the peripheral connected.
-                await client.disconnect()
+            await client.disconnect()
         except Exception:
             _LOGGER.warning("Failed to disconnect Avea client", exc_info=True)
 
@@ -293,12 +320,17 @@ class Bulb:
 
     def disconnect(self) -> None:
         """Disconnect or wait for an ongoing close, which may raise TimeoutError."""
-        with self._op_lock:
+        deadline = time.monotonic() + _WORKER_CLOSE_TIMEOUT
+        if not self._op_lock.acquire(timeout=_WORKER_CLOSE_TIMEOUT):
+            raise TimeoutError("Avea operation still in progress")
+        try:
             if self._client is not None:
                 self._submit(self._disconnect())
                 return
             thread = self._loop_thread if self._loop is None else None
-        self._wait_for_shutdown(thread)
+        finally:
+            self._op_lock.release()
+        self._wait_for_shutdown(thread, deadline)
 
     def _is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected

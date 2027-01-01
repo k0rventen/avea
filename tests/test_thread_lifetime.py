@@ -157,7 +157,7 @@ def test_stalled_finalizer_cleanup_is_bounded(monkeypatch, caplog):
     del bulb
     thread.join(timeout=3)
     assert "Failed to stop Avea notifications" in caplog.text
-    assert "Failed to disconnect Avea client" in caplog.text
+    assert "Timed out disconnecting abandoned Avea client" in caplog.text
     assert not thread.is_alive()
     assert loop.is_closed()
 
@@ -183,4 +183,56 @@ def test_finalizer_does_not_wait_for_disconnect():
         finally:
             loop.call_soon_threadsafe(release.set)
     thread.join(timeout=3)
+    assert loop.is_closed()
+
+
+def test_close_deadline_includes_concurrent_disconnect(monkeypatch):
+    monkeypatch.setattr("avea.avea._WORKER_CLOSE_TIMEOUT", 0.05)
+    bulb = Bulb("test")
+    bulb._ensure_loop()
+    loop = bulb._loop
+    entered = threading.Event()
+    release = asyncio.Event()
+
+    async def disconnect():
+        entered.set()
+        await asyncio.wait_for(release.wait(), 3)
+
+    bulb._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=disconnect)
+    caller = threading.Thread(target=bulb.disconnect)
+    caller.start()
+    try:
+        assert entered.wait(2)
+        with pytest.raises(TimeoutError, match="operation"):
+            bulb.close()
+    finally:
+        loop.call_soon_threadsafe(release.set)
+        caller.join(timeout=3)
+        bulb.close()
+    assert loop.is_closed()
+
+
+def test_collection_after_close_timeout_stops_worker(monkeypatch):
+    monkeypatch.setattr("avea.avea._WORKER_CLOSE_TIMEOUT", 0.05)
+    monkeypatch.setattr("avea.avea._BLE_CLOSE_TIMEOUT", 0.02)
+    bulb = Bulb("test")
+    bulb._ensure_loop()
+    thread, loop = bulb._loop_thread, bulb._loop
+    cancelled = threading.Event()
+
+    async def disconnect():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    bulb._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=disconnect)
+    with pytest.raises(TimeoutError):
+        bulb.close()
+    assert not cancelled.is_set()
+    del bulb
+    gc.collect()
+    thread.join(timeout=3)
+    assert cancelled.is_set()
+    assert not thread.is_alive()
     assert loop.is_closed()
