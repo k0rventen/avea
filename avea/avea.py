@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import suppress
 from typing import Awaitable, Callable, Optional, Sequence
 
@@ -107,6 +107,11 @@ class Bulb:
 
     def _ensure_loop(self) -> None:
         if self._loop is not None:
+            if self._closing is not None:
+                if not self._closing.done():
+                    raise RuntimeError("Bulb shutdown is still in progress")
+                previous, self._closing = self._closing, None
+                previous.result()
             return
         if self._loop_thread is not None and self._loop_thread.is_alive():
             raise RuntimeError("Bulb shutdown is still in progress")
@@ -130,21 +135,24 @@ class Bulb:
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
 
-    def _begin_close(self):
+    def _begin_shutdown(self, close: bool):
         loop = self._loop
         if loop is None:
             return
-        self._loop = None
-        self._device = None
-        client, self._client = self._client, None
-        if client is None:
-            loop.call_soon_threadsafe(loop.stop)
-            return
-        # The future keeps teardown alive independently of the bulb.
-        self._closing = asyncio.run_coroutine_threadsafe(
-            self._disconnect_client(client), loop
-        )
-        self._closing.add_done_callback(lambda _: loop.call_soon_threadsafe(loop.stop))
+        if self._client is not None:
+            self._closing = asyncio.run_coroutine_threadsafe(
+                self._disconnect_client(self._client), loop
+            )
+            self._client = None
+        if close:
+            self._loop = None
+            self._device = None
+            if self._closing is None:
+                loop.call_soon_threadsafe(loop.stop)
+            else:
+                self._closing.add_done_callback(
+                    lambda _: loop.call_soon_threadsafe(loop.stop)
+                )
 
     def _end_connection(self, *, close: bool) -> None:
         worker = threading.current_thread() is self._loop_thread
@@ -158,22 +166,32 @@ class Bulb:
                 return
             raise TimeoutError("Avea operation still in progress")
         try:
-            if close or worker:
-                self._begin_close()
-            elif self._loop is not None:
-                if self._client is not None:
-                    self._submit(self._disconnect())
-                return
-            thread, closing = self._loop_thread, self._closing
+            self._begin_shutdown(close)
+            thread = self._loop_thread if self._loop is None else None
+            closing = self._closing
         finally:
             self._op_lock.release()
 
-        if thread is not None and not worker:
+        if worker:
+            return
+        if thread is not None:
             thread.join(timeout=max(0, deadline - time.monotonic()))
             if thread.is_alive():
                 raise TimeoutError("Avea shutdown is still in progress")
-            if closing is not None:
-                closing.result(timeout=0)
+        if closing is not None:
+            try:
+                error = closing.exception(timeout=max(0, deadline - time.monotonic()))
+            except FutureTimeout as exc:
+                raise TimeoutError("Avea disconnect is still in progress") from exc
+            # A concurrent caller may already have started a new connection.
+            if self._op_lock.acquire(blocking=False):
+                try:
+                    if self._closing is closing:
+                        self._closing = None
+                finally:
+                    self._op_lock.release()
+            if error is not None:
+                raise error
 
     def close(self) -> None:
         """Disconnect and stop the worker. Worker callbacks only request shutdown.
@@ -186,7 +204,7 @@ class Bulb:
     def __del__(self):
         # Never wait for BLE I/O or join a thread during garbage collection.
         with suppress(Exception):
-            self._begin_close()
+            self._begin_shutdown(close=True)
 
     # ------------------------------------------------------------------
     # Connection handling
@@ -247,7 +265,7 @@ class Bulb:
             )
             with suppress(Exception):
                 if client:
-                    await client.disconnect()
+                    await asyncio.wait_for(client.disconnect(), _BLE_TIMEOUT)
             return False
 
         self._client = client
@@ -266,7 +284,10 @@ class Bulb:
             await asyncio.wait_for(
                 client.stop_notify(CONTROL_CHARACTERISTIC_UUID), _BLE_TIMEOUT
             )
-        await asyncio.wait_for(client.disconnect(), _BLE_TIMEOUT)
+        try:
+            await asyncio.wait_for(client.disconnect(), _BLE_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise BleakError("Avea disconnection was not confirmed") from exc
 
     def subscribe_to_notification(self):
         """Return whether notification handling is enabled.
@@ -289,7 +310,7 @@ class Bulb:
             return self._submit(self._connect())
 
     def disconnect(self) -> None:
-        """Disconnect, waiting for any ongoing close. Worker callbacks request close."""
+        """Disconnect without stopping the worker, or wait for an ongoing close."""
         self._end_connection(close=False)
 
     def _is_connected(self) -> bool:

@@ -75,7 +75,7 @@ def test_finalizer_does_not_join():
 def test_stalled_backend_stops_worker(monkeypatch):
     monkeypatch.setattr("avea.avea._BLE_TIMEOUT", 0.01)
     bulb, loop, thread = connected(asyncio.Event().wait)
-    with pytest.raises(asyncio.TimeoutError):
+    with pytest.raises(BleakError, match="not confirmed"):
         bulb.close()
     assert not thread.is_alive() and loop.is_closed()
 
@@ -86,6 +86,8 @@ def test_notify_failure_does_not_hide_disconnect_failure():
     with pytest.raises(BleakError, match="disconnect"):
         bulb.close()
     assert loop.is_closed()
+    bulb.close()
+    bulb.disconnect()
 
 
 def test_normal_disconnect_reuses_worker_until_close():
@@ -123,3 +125,48 @@ def test_timeout_followed_by_collection_still_stops_worker(monkeypatch):
     del bulb
     thread.join(timeout=3)
     assert loop.is_closed() and not thread.is_alive()
+
+
+def test_pending_disconnect_is_shared_with_close(monkeypatch):
+    release = asyncio.Event()
+    disconnect = AsyncMock(side_effect=release.wait)
+    bulb, loop, thread = connected(disconnect)
+    with monkeypatch.context() as m:
+        m.setattr("avea.avea._CLOSE_TIMEOUT", 0)
+        with pytest.raises(TimeoutError):
+            bulb.disconnect()
+        with pytest.raises(RuntimeError, match="shutdown"):
+            bulb.connect()
+        with pytest.raises(TimeoutError):
+            bulb.close()
+    loop.call_soon_threadsafe(release.set)
+    bulb.close()
+    disconnect.assert_awaited_once()
+    assert loop.is_closed()
+
+
+def test_failed_disconnect_is_reported_once():
+    bulb, loop, thread = connected(AsyncMock(side_effect=BleakError("failed")))
+    with pytest.raises(BleakError, match="failed"):
+        bulb.disconnect()
+    bulb.close()
+    assert loop.is_closed()
+
+
+def test_failed_subscription_bounds_cleanup(monkeypatch):
+    monkeypatch.setattr("avea.avea._BLE_TIMEOUT", 0.01)
+    bulb = Bulb("test")
+    bulb._device = SimpleNamespace(name="Avea")
+    client = SimpleNamespace(
+        services=SimpleNamespace(
+            get_characteristic=lambda _: SimpleNamespace(properties=["write"])
+        ),
+        start_notify=AsyncMock(side_effect=BleakError("subscribe")),
+        disconnect=AsyncMock(side_effect=asyncio.Event().wait),
+    )
+    try:
+        with patch("avea.avea.establish_connection", AsyncMock(return_value=client)):
+            assert not bulb.connect()
+        client.disconnect.assert_awaited_once()
+    finally:
+        bulb.close()
