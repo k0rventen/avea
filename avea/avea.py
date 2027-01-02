@@ -11,7 +11,11 @@ import re
 import threading
 import time
 import weakref
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import (
+    CancelledError,
+    ThreadPoolExecutor,
+    TimeoutError as FutureTimeout,
+)
 from contextlib import suppress
 from typing import Awaitable, Callable, Optional, Sequence
 
@@ -55,6 +59,14 @@ def _format_firmware_version(value: str) -> str:
 
 def _decode_ble_string(payload: bytes | bytearray) -> str:
     return payload.decode("utf-8").split("\x00", 1)[0]
+
+
+def _log_disconnect_failure(future):
+    # Report late failures even if the caller stopped waiting or was collected.
+    if future.cancelled():
+        _LOGGER.warning("Avea disconnect cancelled")
+    elif (error := future.exception()) is not None:
+        _LOGGER.warning("Avea disconnect failed: %s", error)
 
 
 class Bulb:
@@ -107,15 +119,7 @@ class Bulb:
 
     def _ensure_loop(self) -> None:
         if self._loop is not None:
-            if self._closing is not None:
-                if not self._closing.done():
-                    raise RuntimeError("Bulb shutdown is still in progress")
-                previous, self._closing = self._closing, None
-                previous.result()
             return
-        if self._loop_thread is not None and self._loop_thread.is_alive():
-            raise RuntimeError("Bulb shutdown is still in progress")
-        self._closing = None
         loop = asyncio.new_event_loop()
         self._loop = loop
         ready = threading.Event()
@@ -126,12 +130,7 @@ class Bulb:
         ready.wait()
 
     def _submit(self, coro: Awaitable):
-        try:
-            self._ensure_loop()
-        except Exception:
-            if asyncio.iscoroutine(coro):
-                coro.close()
-            raise
+        self._ensure_loop()
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result()
 
@@ -143,6 +142,7 @@ class Bulb:
             self._closing = asyncio.run_coroutine_threadsafe(
                 self._disconnect_client(self._client), loop
             )
+            self._closing.add_done_callback(_log_disconnect_failure)
             self._client = None
         if close:
             self._loop = None
@@ -183,14 +183,13 @@ class Bulb:
                 error = closing.exception(timeout=max(0, deadline - time.monotonic()))
             except FutureTimeout as exc:
                 raise TimeoutError("Avea disconnect is still in progress") from exc
-            # A concurrent caller may already have started a new connection.
             if self._op_lock.acquire(blocking=False):
                 try:
                     if self._closing is closing:
                         self._closing = None
                 finally:
                     self._op_lock.release()
-            if error is not None:
+            if close and error is not None:
                 raise error
 
     def close(self) -> None:
@@ -301,17 +300,38 @@ class Bulb:
         return True
 
     def connect(self) -> bool:
-        """Connect to the bulb over Bluetooth Low Energy.
+        """Connect, returning False if a previous teardown is still pending.
 
-        Returns:
-            ``True`` if a connection is available, otherwise ``False``.
+        Wait at most ten seconds for cleanup. Its outcome belongs to the
+        previous connection and is logged independently.
         """
         with self._op_lock:
+            if threading.current_thread() is self._loop_thread:
+                return self._is_connected()
+            if self._loop is None and self._loop_thread is not None:
+                self._loop_thread.join(timeout=_CLOSE_TIMEOUT)
+                if self._loop_thread.is_alive():
+                    return False
+            elif self._closing is not None:
+                try:
+                    self._closing.exception(timeout=_CLOSE_TIMEOUT)
+                except FutureTimeout:
+                    return False
+                except CancelledError:
+                    pass  # Already reported by the completion callback.
+            self._closing = None
             return self._submit(self._connect())
 
     def disconnect(self) -> None:
-        """Disconnect without stopping the worker, or wait for an ongoing close."""
-        self._end_connection(close=False)
+        """Request disconnection without raising cleanup errors.
+
+        As in 1.8.0, None is not confirmation of a physical disconnect.
+        Failures and timeouts are logged. Use close() for explicit shutdown.
+        """
+        try:
+            self._end_connection(close=False)
+        except Exception as exc:
+            _LOGGER.warning("Avea disconnect incomplete: %s", exc)
 
     def _is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected

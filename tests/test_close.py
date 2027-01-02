@@ -33,11 +33,10 @@ def test_close_timeout_retry_and_concurrent_waiters(monkeypatch):
             assert entered.wait(2)
             with monkeypatch.context() as m:
                 m.setattr("avea.avea._CLOSE_TIMEOUT", 0)
-                for call in (bulb.close, bulb.disconnect):
-                    with pytest.raises(TimeoutError):
-                        call()
-                with pytest.raises(RuntimeError, match="shutdown"):
-                    bulb.connect()
+                with pytest.raises(TimeoutError):
+                    bulb.close()
+                assert bulb.disconnect() is None
+                assert not bulb.connect()
             others = [pool.submit(bulb.close) for _ in range(2)]
         finally:
             loop.call_soon_threadsafe(release.set)
@@ -133,10 +132,8 @@ def test_pending_disconnect_is_shared_with_close(monkeypatch):
     bulb, loop, thread = connected(disconnect)
     with monkeypatch.context() as m:
         m.setattr("avea.avea._CLOSE_TIMEOUT", 0)
-        with pytest.raises(TimeoutError):
-            bulb.disconnect()
-        with pytest.raises(RuntimeError, match="shutdown"):
-            bulb.connect()
+        assert bulb.disconnect() is None
+        assert not bulb.connect()
         with pytest.raises(TimeoutError):
             bulb.close()
     loop.call_soon_threadsafe(release.set)
@@ -145,12 +142,12 @@ def test_pending_disconnect_is_shared_with_close(monkeypatch):
     assert loop.is_closed()
 
 
-def test_failed_disconnect_is_reported_once():
+def test_failed_disconnect_is_reported_once(caplog):
     bulb, loop, thread = connected(AsyncMock(side_effect=BleakError("failed")))
-    with pytest.raises(BleakError, match="failed"):
-        bulb.disconnect()
+    assert bulb.disconnect() is None
     bulb.close()
     assert loop.is_closed()
+    assert caplog.text.count("Avea disconnect failed: failed") == 1
 
 
 def test_failed_subscription_bounds_cleanup(monkeypatch):
