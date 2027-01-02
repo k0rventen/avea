@@ -16,6 +16,7 @@ def test_abandoned_bulb_does_not_retain_its_thread():
     try:
         del bulb
         gc.collect()
+        thread.join(timeout=3)
         assert ref() is None
         assert not thread.is_alive()
         assert loop.is_closed()
